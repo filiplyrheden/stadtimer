@@ -124,6 +124,79 @@
       outline: 3px solid #81a98c;
       outline-offset: 3px;
     }
+    .settings {
+      text-align: left;
+      padding-top: 8px;
+    }
+
+    .setting {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      padding: 14px 0;
+      cursor: pointer;
+    }
+
+    .setting + .setting {
+      border-top: 1px solid #d5ddd5;
+    }
+
+    .setting-text {
+      flex: 1;
+    }
+
+    .setting-text strong, .setting-text span {
+      display: block;
+    }
+
+    .setting-text span {
+      font-size: 13px;
+      color: #65736b;
+      margin-top: 3px;
+    }
+
+    .setting input {
+      appearance: none;
+      flex: 0 0 44px;
+      width: 44px;
+      height: 26px;
+      border-radius: 20px;
+      background: #949e96;
+      position: relative;
+      margin: 0;
+      cursor: pointer;
+    }
+
+    .setting input::after {
+      content: '';
+      position: absolute;
+      width: 20px;
+      height: 20px;
+      left: 3px;
+      top: 3px;
+      border-radius: 50%;
+      background: white;
+      transition: transform .15s;
+    }
+
+    .setting input:checked {
+      background: #438363;
+    }
+
+    .setting input:checked::after {
+      transform: translateX(18px);
+    }
+
+    .setting input:focus-visible {
+      outline: 3px solid #81a98c;
+      outline-offset: 3px;
+    }
+
+    .setting-icon {
+      width: 23px;
+      height: 23px;
+      flex-shrink: 0;
+    }
     </style>
   </head>
   <body>
@@ -148,6 +221,29 @@
         <div class="total" id="total">00:00</div>
         <div id="rounds">0 intervaller</div>
         <div id="summary" role="status"></div>
+      </section>
+      <section class="settings" aria-label="Inställningar">
+        <label class="setting">
+          <svg class="setting-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M11 5 6 9H3v6h3l5 4V5ZM15 9a4 4 0 0 1 0 6M18 5a9 9 0 0 1 0 14"/>
+          </svg>
+          <span class="setting-text">
+            <strong>Ljudsignal</strong>
+            <span>Spela ett pling när tiden är slut</span>
+          </span>
+          <input id="sound" type="checkbox" role="switch" checked>
+        </label>
+        <label class="setting">
+          <svg class="setting-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true">
+            <rect x="7" y="2" width="10" height="20" rx="2"/>
+            <path d="M11 18h2"/>
+          </svg>
+          <span class="setting-text">
+            <strong>Håll skärmen vaken</strong>
+            <span id="wake-description">Medan timern är igång</span>
+          </span>
+          <input id="wake" type="checkbox" role="switch" checked>
+        </label>
       </section>
     </main>
 
@@ -176,6 +272,104 @@
         } catch {}
       }
 
+      // Preferences, audio and screen wake lock
+      const PREF_KEY = 'stadtimer-settings-v1';
+      let prefs = { sound: true, wake: true };
+      try {
+        prefs = { ...prefs, ...JSON.parse(localStorage.getItem(PREF_KEY)) };
+      } catch {}
+
+      $('sound').checked = prefs.sound;
+      $('wake').checked = prefs.wake;
+      let audioContext;
+      let wakeLock = null;
+      let wakePending = false;
+
+      function savePrefs() {
+        try {
+          localStorage.setItem(PREF_KEY, JSON.stringify(prefs));
+        } catch {}
+      }
+
+      // Unlock audio during a user gesture, as required by iOS.
+      function prepareAudio() {
+        if (!prefs.sound) return;
+        try {
+          const Audio = window.AudioContext || window.webkitAudioContext;
+          if (!Audio) return;
+          audioContext ||= new Audio();
+          audioContext.resume().catch(() => {});
+        } catch {}
+      }
+
+      function playChime() {
+        if (!prefs.sound || !audioContext || audioContext.state !== 'running') return;
+        const now = audioContext.currentTime;
+        [660, 880, 1047].forEach((frequency, index) => {
+          const oscillator = audioContext.createOscillator();
+          const gain = audioContext.createGain();
+          const start = now + index * 0.18;
+          oscillator.type = 'sine';
+          oscillator.frequency.value = frequency;
+          gain.gain.setValueAtTime(0.001, start);
+          gain.gain.exponentialRampToValueAtTime(0.22, start + 0.025);
+          gain.gain.exponentialRampToValueAtTime(0.001, start + 0.45);
+          oscillator.connect(gain).connect(audioContext.destination);
+          oscillator.start(start);
+          oscillator.stop(start + 0.46);
+        });
+      }
+
+      function shouldKeepAwake() {
+        return prefs.wake && s.start !== null && document.visibilityState === 'visible';
+      }
+
+      async function syncWakeLock() {
+        if (!('wakeLock' in navigator)) return;
+        if (!shouldKeepAwake()) {
+          const lock = wakeLock;
+          wakeLock = null;
+          if (lock) await lock.release().catch(() => {});
+          return;
+        }
+        if (wakeLock || wakePending) return;
+        wakePending = true;
+        try {
+          const lock = await navigator.wakeLock.request('screen');
+          if (!shouldKeepAwake()) {
+            await lock.release();
+            return;
+          }
+          wakeLock = lock;
+          $('wake-description').textContent = 'Skärmen hålls vaken';
+          lock.addEventListener('release', () => {
+            if (wakeLock === lock) wakeLock = null;
+            $('wake-description').textContent = 'Medan timern är igång';
+          });
+        } catch {
+          $('wake-description').textContent = 'Kunde inte hålla skärmen vaken';
+        } finally {
+          wakePending = false;
+        }
+      }
+
+      if (!('wakeLock' in navigator)) {
+        $('wake').disabled = true;
+        $('wake-description').textContent = 'Stöds inte av den här webbläsaren';
+      }
+
+      $('sound').onchange = () => {
+        prefs.sound = $('sound').checked;
+        savePrefs();
+        if (prefs.sound) prepareAudio();
+      };
+
+      $('wake').onchange = () => {
+        prefs.wake = $('wake').checked;
+        savePrefs();
+        syncWakeLock();
+      };
+
       // Timer calculations
       function elapsed(now = Date.now()) {
         return s.start === null ? 0 : Math.min(D, Math.max(0, now - s.start));
@@ -190,6 +384,7 @@
         s.rounds++;
         s.start = null;
         save();
+        syncWakeLock();
       }
 
       function fmt(ms, ceil = false) {
@@ -204,7 +399,7 @@
 
         if (s.start !== null && elapsed(now) >= D) {
           stop(now);
-          if (navigator.vibrate) navigator.vibrate(150);
+          playChime();
         }
 
         const active = s.start !== null;
@@ -217,9 +412,9 @@
         $('rounds').textContent = s.rounds + ' ' + (s.rounds === 1 ? 'intervall' : 'intervaller');
         $('primary').textContent = s.done
           ? 'Nytt arbetspass'
-          : active ? 'Stoppa och spara' : 'Starta 5 minuter';
+          : active ? 'Stoppa och spara' : 'Starta';
         $('finish').disabled = s.done || (!active && !s.rounds);
-        $('status').textContent = s.done
+        if ($('status')) $('status').textContent = s.done
           ? 'Arbetspasset är avslutat.'
           : active
             ? 'Fokusera på nästa lilla steg.'
@@ -240,8 +435,10 @@
           return;
         }
 
+        prepareAudio();
         s.start = Date.now();
         save();
+        syncWakeLock();
         render();
       };
 
@@ -254,10 +451,15 @@
 
       // Refresh when returning to the app
       setInterval(render, 150);
-      document.addEventListener('visibilitychange', render);
-      window.addEventListener('pageshow', render);
-      window.addEventListener('focus', render);
-      render();
+      function resume() {
+        render();
+        syncWakeLock();
+      }
+
+      document.addEventListener('visibilitychange', resume);
+      window.addEventListener('pageshow', resume);
+      window.addEventListener('focus', resume);
+      resume();
 
       // Offline PWA support
       if ('serviceWorker' in navigator) {
